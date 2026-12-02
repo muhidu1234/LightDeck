@@ -17,7 +17,7 @@ except ImportError:          # not Windows
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 NAME = "LightDeck"
-FLAG = "--startup"            # tells the app it was started by Windows (opens minimized)
+FLAG = "--startup"            # tells the app it was started by Windows (starts hidden in the background)
 
 
 def command():

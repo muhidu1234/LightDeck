@@ -122,6 +122,8 @@ class Driver:
         self.latest = None
         self.alive = True
         self.error = ""
+        self.busy_since = 0.0          # when the running send() started (0 = not sending): a stuck device shows here
+        self.last_ok = 0.0             # when a frame last went out
         try:
             self.connect(found)
         except Exception:
@@ -157,8 +159,10 @@ class Driver:
                 time.sleep(0.005)
                 continue
             try:
+                self.busy_since = now
                 self.send(frame)
                 last, last_time = frame, now
+                self.last_ok = time.perf_counter()
                 if self.on_sent:
                     self.on_sent(self.display)
             except OSError as e:
@@ -167,6 +171,8 @@ class Driver:
             except Exception:
                 self.error = f"{self.display}: {traceback.format_exc(limit=1).strip().splitlines()[-1]}"
                 self.alive = False
+            finally:
+                self.busy_since = 0.0
 
     def close(self):
         self.alive = False

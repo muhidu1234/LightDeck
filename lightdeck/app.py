@@ -15,8 +15,9 @@ import hud
 import report
 import usbcapture
 import startup
-from effect_base import PALETTE_PRESETS
-from engine import DRIVERS_DIR, EFFECTS_DIR, FIRST_RUN, FPS_MAX, FPS_MIN, GLOBAL, VERSION, Engine
+import tray
+from effect_base import PALETTE_PRESETS, own_colors_chosen
+from engine import APP_DIR, DRIVERS_DIR, EFFECTS_DIR, FIRST_RUN, FPS_MAX, FPS_MIN, GLOBAL, VERSION, Engine
 
 FOLLOW = "Same as All lights"
 # settings text uses a clean, readable font; headings and buttons keep the theme's font
@@ -100,6 +101,7 @@ class App:
         self.root = root
         self.engine = engine or Engine()
         self.engine.start()
+        self.engine.scan_wallpaper(force=False)   # wallpaper colors for the palette presets (background)
         self.sel = GLOBAL          # selected tree item id
         self.tree_sig = None
         self.preview_sig = None
@@ -111,7 +113,6 @@ class App:
 
         root.title(f"LightDeck {VERSION}")
         try:
-            from engine import APP_DIR
             icon = APP_DIR / "lightdeck.ico"
             if icon.exists():
                 root.iconbitmap(default=str(icon))
@@ -121,13 +122,17 @@ class App:
         root.minsize(1100, 760)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.apply_theme(self.engine.cfg.get("theme", DEFAULT_THEME))
+        self.background = tray.Background(self, APP_DIR / "lightdeck.ico" if (APP_DIR / "lightdeck.ico").exists() else "")
         self.tick_fast()
         self.tick_slow()
         self.settings_win = None
         self.capture = None      # an ongoing device recording: {folder, vid, pid, name}
         startup.refresh()
         if startup.started_by_windows():
-            self.root.iconify()          # started at sign-in: lights on, window waits in the taskbar
+            if self.engine.cfg.get("background", True):
+                self.background.hide()   # started at sign-in: lights on, straight to the icon next to the clock
+            else:
+                self.root.iconify()
         else:
             self.root.after(300, self.bring_to_front)
         if FIRST_RUN:
@@ -1089,6 +1094,8 @@ class App:
         eff = self.engine.get_effect(target)
         if eff is not None and key in eff.values:
             eff.values[key] = value
+            if own_colors_chosen(eff, key):        # your own colors: stop following the wallpaper
+                self.engine.link_wallpaper(target, None)
             if key in getattr(self, "_controllers", ()):
                 self.root.after(10, lambda: self.refresh_details(keep_scroll=True))
 
@@ -1210,15 +1217,20 @@ class App:
 
         bar.bind("<Configure>", lambda e: draw_bar())
         mine = {f"★ {s['name']}": s["colors"] for s in self.engine.palette_slots() if s}   # My palettes first
-        choices = {**mine, **self.engine.palette_presets()}
+        wall = self.engine.wallpaper_colors()
+        WALL = "◆ My wallpaper (follows it)"
+        choices = {**({WALL: wall} if wall else {}), **mine, **self.engine.palette_presets()}
         presets = ttk.Combobox(tools, values=list(choices), state="readonly", width=20, font=self.ui)
         presets.set("Load a preset...")
         presets.pack(side="left")
 
         def load_preset(_=None):
-            state["colors"] = list(choices[presets.get()])
+            picked = presets.get()
+            state["colors"] = list(choices[picked])
             presets.set("Load a preset...")
             commit()
+            if picked == WALL:                     # keeps following the wallpaper (any effect, any light)
+                self.engine.link_wallpaper(target, "All colors")
 
         presets.bind("<<ComboboxSelected>>", load_preset)
 
@@ -1332,6 +1344,9 @@ class App:
     # ---------- timers ----------
     def tick_fast(self):
         t = time.perf_counter()
+        if self.background.hidden or self.root.state() not in ("normal", "zoomed"):
+            self.root.after(300, self.tick_fast)      # nobody is looking: don't draw anything
+            return
         self.frame_no += 1
         try:
             self.draw_preview(t)
@@ -1375,7 +1390,7 @@ class App:
         if clash:
             names = " and ".join(n for n, _, _ in clash[:2])
             err = f"  ·  ⚠ Close {names}: it fights LightDeck over the lights (Settings > Other RGB apps)" + err
-        self.status_text = eng.status + fps + err
+        self.status_text = f"{eng.status}  ·  {eng.sync_status()[1]}" + fps + err
         if eng.reload_if_changed():
             self.tree_sig = None
             self.refresh_details()
@@ -1469,9 +1484,15 @@ class App:
 
         ttk.Checkbutton(body, text="Start LightDeck with Windows", variable=start_var,
                         command=toggle_startup, style="Form.TCheckbutton").pack(anchor="w")
-        self._hint(body, "LightDeck opens minimized in the taskbar when you sign in to Windows, "
+        self._hint(body, "LightDeck starts in the background when you sign in to Windows, "
                          "so your lights come on by themselves.", wrap=440)
         msg.pack(anchor="w")
+        back_var = tk.BooleanVar(value=self.engine.cfg.get("background", True))
+        ttk.Checkbutton(body, text="Keep running in the background when I close the window", variable=back_var,
+                        command=lambda: self.engine.cfg.__setitem__("background", back_var.get()),
+                        style="Form.TCheckbutton").pack(anchor="w", pady=(8, 0))
+        self._hint(body, "Click LightDeck's icon next to the clock to open it again, right-click it to quit.", wrap=440)
+        ttk.Button(body, text="Re-sync lights now", command=self.engine.resync).pack(anchor="w", pady=(8, 0))
 
         self._wifi_section(box, win)
         self._other_apps_section(box, win)
@@ -1733,6 +1754,11 @@ class App:
                 usbcapture.stop(self.capture["folder"])
             finally:
                 usbcapture.discard(self.capture["folder"])
+                self.capture = None
+        self.background.on_close()            # hides to the icon next to the clock, or quits
+
+    def quit(self):
+        self.background.close()
         try:
             self.engine.save_config()
         finally:
@@ -1746,6 +1772,8 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    if not tray.claim():
+        return                                 # LightDeck is already running: it shows its window
     root = tk.Tk()
     engine = Engine()
     if engine.cfg.get("ui", "nightcity") == "nightcity":

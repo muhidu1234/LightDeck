@@ -2,7 +2,8 @@
 
 Pages: Lights (every light, on/off, live colors) · Light settings (effect, colors, speed... for one light or
 all) · Preview (every LED, live) · Effects (gallery with live samples) · Palettes (ready-made Night City
-palettes + "My palettes" slots you can save, share and use on any light) · Settings (app options).
+palettes + "My palettes" slots you can save, share and use on any light) · Wallpaper (the desktop
+picture's colors on any light, any effect; mix effects in the same colors) · Settings (app options).
 Everything is drawn on canvases so it can animate: rain and a skyline behind the pages, a glitching title,
 sliding menu, pages that glitch in. The classic window is still there (Settings > Classic window);
 it is also where splitting cables, LED counts, Wi-Fi lights and device recording live for now.
@@ -25,8 +26,10 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageTk
 import apps
 import report
 import startup
-from effect_base import (PALETTE_GROUPS, PALETTE_PRESETS, PALETTE_SLOTS, apply_palette, palette_param,
-                         parse_share_code, share_code)
+import tray
+import wallpaper
+from effect_base import (PALETTE_GROUPS, PALETTE_PRESETS, PALETTE_SLOTS, apply_palette, can_take_colors,
+                         color_param, own_colors_chosen, palette_param, parse_share_code, share_code)
 from engine import APP_DIR, DRIVERS_DIR, EFFECTS_DIR, FPS_MAX, FPS_MIN, GLOBAL, VERSION
 
 NAVY, PANEL, CARD, CARD_HI, EDGE = "#060a1c", "#0b1230", "#0e1640", "#15205a", "#1f3a7a"
@@ -35,7 +38,7 @@ OFF = "#3a4677"
 SIDE, TICK = 210, 26
 SLIDE_DIST, SLIDE_TIME = 48.0, 0.34        # page change: how far the new page glides in (px) and for how long (s)
 PAGES = [("lights", "Lights"), ("settings", "Light settings"), ("preview", "Preview"), ("effects", "Effects"),
-         ("palettes", "Palettes"), ("app", "Settings")]
+         ("palettes", "Palettes"), ("wallpaper", "Wallpaper"), ("app", "Settings")]
 
 
 def rgb(h):
@@ -110,9 +113,14 @@ class NightCity:
         self.build_ticker()
         self.build_backdrop()
         self.show("lights", instant=True)
+        engine.scan_wallpaper(force=False)       # wallpaper colors ready for the Wallpaper page (background)
         startup.refresh()
+        self.background = tray.Background(self, APP_DIR / "lightdeck.ico" if (APP_DIR / "lightdeck.ico").exists() else "")
         if startup.started_by_windows():
-            root.iconify()
+            if engine.cfg.get("background", True):
+                self.background.hide()           # straight to the icon next to the clock
+            else:
+                root.iconify()
         self.frame()
         self.slow()
 
@@ -273,9 +281,14 @@ class NightCity:
             s.tag_bind(tag, "<Button-1>", lambda e, k=key: self.show(k))
             s.tag_bind(tag, "<Enter>", lambda e, k=key: (self.nav[k].update(hover=True), s.config(cursor="hand2")))
             s.tag_bind(tag, "<Leave>", lambda e, k=key: (self.nav[k].update(hover=False), s.config(cursor="")))
-        self.link_dot = s.create_oval(26, 452, 34, 460, fill=CYAN, outline="")
-        self.link_text = s.create_text(42, 456, text="Connecting...", anchor="w", fill=DIM, font=self.f(9))
-        self.fps_text = s.create_text(26, 480, text="", anchor="w", fill=LAV, font=(self.mono, 9))
+        ly = 112 + len(PAGES) * 52 + 24                                       # status under the menu
+        self.link_dot = s.create_oval(26, ly - 4, 34, ly + 4, fill=CYAN, outline="")
+        self.link_text = s.create_text(42, ly, text="Connecting...", anchor="w", fill=DIM, font=self.f(9), width=150)
+        for item in (self.link_dot, self.link_text):
+            s.tag_bind(item, "<Button-1>", lambda e: self.show("app"))
+            s.tag_bind(item, "<Enter>", lambda e: s.config(cursor="hand2"))
+            s.tag_bind(item, "<Leave>", lambda e: s.config(cursor=""))
+        self.fps_text = s.create_text(26, ly + 24, text="", anchor="w", fill=LAV, font=(self.mono, 9))
 
     def build_ticker(self):
         t = self.tick
@@ -533,6 +546,35 @@ class NightCity:
                 y = self.view.bbox(d)[3] + 12
             self.button(x + 24, y, "Reset to default", lambda: (eng.reset_effect(target), self.rerender()), small=True)
             y += 40
+            if can_take_colors(eff):                                       # wallpaper colors
+                role = eng.wallpaper_role(target)
+                wcols = eng.wallpaper_colors()
+                self.text(x + 24, y + 10, "WALLPAPER COLORS", 9, LAV)
+                if role:
+                    ex = self.diamonds(x + 160, y + 1, wallpaper.for_role(wcols, role)[:6], 18, 4) + 8
+                    self.text(ex, y + 10, f"following your wallpaper ({role.lower()}): they stay when you switch "
+                                          f"effects", 9, CYAN)
+                    y += 32
+                    bx = x + 24
+                    for r in wallpaper.ROLES:
+                        if r != role:
+                            bx += self.button(bx, y, r, lambda r=r: (eng.link_wallpaper(target, r), self.rerender()),
+                                              small=True) + 8
+                    self.button(bx, y, "Stop following", lambda: (eng.link_wallpaper(target, None), self.rerender()),
+                                small=True)
+                else:
+                    if wcols:
+                        self.diamonds(x + 160, y + 1, wcols[:6], 18, 4)
+                    y += 32
+
+                    def follow():
+                        if not eng.wallpaper_colors():
+                            eng.scan_wallpaper(force=False)
+                            return self.say("Scanning your wallpaper... click again in a second.")
+                        eng.link_wallpaper(target, "All colors")
+                        self.rerender()
+                    self.button(x + 24, y, "Use my wallpaper colors", follow, accent=True, small=True)
+                y += 40
         self.resize_card(top_card, x, w, y - top_card)
         y += 16
         if eff is None or following:
@@ -593,19 +635,28 @@ class NightCity:
             self.engine.rename(z.key if z.part else z.hw_key, new)
             self.rerender()
 
-    def set_value(self, key, value):
-        eff = self.engine.get_effect(self.target)
+    def set_value(self, key, value, target=None):
+        """Change one effect setting of `target` (default: the light picked on Light settings)."""
+        eng = self.engine
+        target = self.target if target is None else target
+        eff = eng.get_effect(target)
         if eff is not None and key in eff.values:
             eff.values[key] = value
+            # picking your own colors on a light that follows the wallpaper: it stops following
+            if eng.wallpaper_role(target) and own_colors_chosen(eff, key):
+                eng.link_wallpaper(target, None)
+                self.message = "Your own colors now: this light no longer follows the wallpaper."
+                self._keep_message = True
+                self.root.after(10, self.rerender)
             if key in getattr(self, "controllers", ()):
                 self.root.after(10, self.rerender)
 
-    def param_row(self, x, y, w, key, p, value):
+    def param_row(self, x, y, w, key, p, value, target=None):
         v = self.view
         self.text(x, y + 13, p.label, 11, WHITE, width=200)
         cx, cw = x + 220, w - 220
         if p.kind == "number":
-            self.slider(cx, y + 13, cw - 70, p.min, p.max, p.step, value, lambda val, k=key: self.set_value(k, val))
+            self.slider(cx, y + 13, cw - 70, p.min, p.max, p.step, value, lambda val, k=key: self.set_value(k, val, target))
             y += 30
         elif p.kind == "color":
             tag = self.uid()
@@ -615,27 +666,27 @@ class NightCity:
             def pick(k=key, cur=value):
                 res = colorchooser.askcolor(color=cur, title=p.label, parent=self.root)
                 if res and res[1]:
-                    self.set_value(k, res[1])
+                    self.set_value(k, res[1], target)
                     self.rerender()
             self.bind_click(tag, pick)
             y += 34
         elif p.kind == "choice":
-            y = self.chips(cx, y, list(p.options), value, lambda val, k=key: (self.set_value(k, val), self.rerender()), cw) - 4
+            y = self.chips(cx, y, list(p.options), value, lambda val, k=key: (self.set_value(k, val, target), self.rerender()), cw) - 4
         elif p.kind == "bool":
-            self.toggle(cx, y + 2, bool(value), lambda val, k=key: self.set_value(k, val))
+            self.toggle(cx, y + 2, bool(value), lambda val, k=key: self.set_value(k, val, target))
             y += 32
         elif p.kind == "palette":
-            y = self.palette_row(cx, y, cw, key, p, list(value or p.default))
+            y = self.palette_row(cx, y, cw, key, p, list(value or p.default), target)
         if getattr(p, "hint", None):
             t = self.text(x + 220, y + 2, p.hint, 9, DIM, width=w - 220, anchor="nw")
             y = self.view.bbox(t)[3] + 6
         return y + 10
 
-    def palette_row(self, x, y, w, key, p, colors):
+    def palette_row(self, x, y, w, key, p, colors, target=None):
         v = self.view
 
         def commit(cols):
-            self.set_value(key, list(cols))
+            self.set_value(key, list(cols), target)
             self.rerender()
 
         for i, col in enumerate(colors):
@@ -734,6 +785,7 @@ class NightCity:
             self.say(f"{eff.name if eff else 'This effect'} has no colors to change: pick an effect with a palette "
                      f"first (see the list above).")
             return
+        self.engine.link_wallpaper(t, None)                   # a chosen palette replaces the wallpaper colors
         self.say(f"{name} is now on {'All lights' if t == GLOBAL else self.target_name()} ({eff.name}).")
 
     def page_palettes(self):
@@ -754,6 +806,24 @@ class NightCity:
         rows = {orig: (name, cols, changed) for g in eng.palette_groups().values() for orig, name, cols, changed in g}
         if self.editing in rows:                                               # the palette being edited
             y = self.palette_editor(x, y, w, self.editing, *rows[self.editing]) + 18
+        # the wallpaper's colors (they follow the wallpaper, see the Wallpaper page)
+        wcols = eng.wallpaper_colors()
+        if wcols and eff is not None and can_take_colors(eff):
+            role = eng.wallpaper_role(t)
+            tag = self.uid()
+            poly = self.card(x, y, w, 64, tags=(tag,), pulse=False, fill=CARD_HI if role else CARD)
+            self.text(x + 18, y + 22, "FROM YOUR WALLPAPER", 10, PINK if role else CYAN, bold=True, tags=(tag,))
+            self.text(x + 18, y + 44, "following it" if role else "click to use it: changes with your wallpaper", 9,
+                      DIM, tags=(tag,))
+            self.view.create_image(x + 300, y + 24, image=self.blend_image(wcols, int(w - 430), 16), anchor="nw",
+                                   tags=("page", tag))
+
+            def use_wall():
+                eng.link_wallpaper(t, "All colors")
+                self.say(f"Your wallpaper colors are now on {tname} ({eff.name}), and follow the wallpaper.")
+            self.bind_click(tag, use_wall, lambda hov: self.view.itemconfig(poly, outline=CYAN if hov else EDGE))
+            self.button(x + w - 112, y + 19, "Wallpaper", lambda: self.show("wallpaper"), small=True)
+            y += 82
         # your own palettes
         self.text(x, y + 6, "MY PALETTES", 10, PINK, bold=True)
         self.text(x + 124, y + 6, "save your own colors in a slot: every light and every effect can use them", 9, DIM)
@@ -976,6 +1046,252 @@ class NightCity:
             self.engine.set_palette_slot(i, None, None)
             self.rerender()
 
+    # ---------- Wallpaper ----------
+    def wall_image(self, w, h):
+        """The wallpaper, cropped to fill w x h (cached until the next scan)."""
+        key = ("wall", self.engine.wall_version, w, h)
+        if key not in self.cache:
+            for k in [k for k in self.cache if k[0] == "wall"]:
+                del self.cache[k]
+            img = self.engine.wall_thumb
+            if img is None:
+                return None
+            f = max(w / img.width, h / img.height)
+            big = img.resize((max(w, int(img.width * f + .5)), max(h, int(img.height * f + .5))), Image.LANCZOS)
+            l, t = (big.width - w) // 2, (big.height - h) // 2
+            self.cache[key] = ImageTk.PhotoImage(big.crop((l, t, l + w, t + h)))
+        return self.cache[key]
+
+    def diamonds(self, x, y, colors, size=32, gap=8):
+        for k, col in enumerate(colors):
+            sx, r = x + k * (size + gap), size / 2
+            self.view.create_polygon(sx + r, y, sx + size, y + r, sx + r, y + size, sx, y + r, fill=col, outline="",
+                                     tags="page")
+        return x + len(colors) * (size + gap)
+
+    def page_wallpaper(self):
+        eng = self.engine
+        x, w = self.x0, self.cw
+        y = self.head("WALLPAPER", "what's on your desktop, on your lights")
+        wp = eng.cfg["wallpaper"]
+        source = wp.get("source") if wp.get("source") in wallpaper.SOURCES else wallpaper.SOURCES[0]
+        colors = eng.wallpaper_colors()
+        if eng.wall_thumb is None or not colors:
+            eng.scan_wallpaper(force=False)                    # the page redraws when the scan is done
+        # --- the picture and the colors found in it ---
+        top = y
+        self.card(x, y, w, 10, fill=CARD_HI)
+        iw, ih = 336, 189
+        img = self.wall_image(iw, ih)
+        self._wall_item = None
+        if img is not None:
+            self._wall_item = (self.view.create_image(x + 22, y + 22, image=img, anchor="nw", tags="page"), iw, ih)
+        else:
+            self.text(x + 22 + iw / 2, y + 22 + ih / 2, eng.wall_error or "Reading the colors...", 10, DIM,
+                      anchor="center", width=iw - 20)
+        self.view.create_rectangle(x + 21, y + 21, x + 23 + iw, y + 23 + ih, outline=CYAN, tags="page")
+        self.button(x + 22, y + ih + 38, "Scan again", lambda: eng.scan_wallpaper(force=True), small=True)
+        note = eng.wall_error or ("Reads what's behind LightDeck's own window too." if source == "Screen" else
+                                  "Every clearly different color of the picture, main color first.")
+        self.text(x + 130, y + ih + 51, note, 9, PINK if eng.wall_error else DIM, width=iw - 100)
+
+        def set_wp(**kw):
+            wp.update(kw)
+            eng.scan_wallpaper(force=True)
+            eng.save_config()
+            self.rerender()
+        rx, rw = x + iw + 54, w - iw - 76
+        self.text(rx, y + 30, "READ FROM", 9, LAV)
+        self.chips(rx, y + 42, list(wallpaper.SOURCES), source, lambda src: set_wp(source=src, sig=""), rw)
+        self.text(rx, y + 86, wallpaper.SOURCE_HINTS.get(source, ""), 9, DIM, width=rw)
+        self.text(rx, y + 114, f"COLORS FOUND: {len(colors)}" if colors else "COLORS FOUND", 9, LAV)
+        self.text(rx + 140, y + 114, "main color first  ·  % = how much of the picture has it", 9, DIM)
+        if colors:
+            shares = wp.get("shares") or {}
+            gap = min(44, max(30, int(rw // max(1, len(colors)))))       # up to 9 colors fit
+            self.diamonds(rx, y + 128, colors, gap - 10, 10)
+            for k, col in enumerate(colors):
+                if col in shares:
+                    sh = shares[col] * 100
+                    self.text(rx + k * gap + (gap - 10) / 2, y + 128 + gap, f"{sh:.0f}%" if sh >= 1 else "<1%", 8,
+                              DIM, anchor="center")
+            self.view.create_image(rx, y + 182, image=self.blend_image(colors, int(rw), 8), anchor="nw", tags="page")
+        self.text(rx, y + 216, "How many", 10, WHITE)
+        want = str(wp.get("how_many", "auto"))
+        self.chips(rx + 120, y + 203, ["Auto", "3", "4", "5", "6", "8"], "Auto" if want == "auto" else want,
+                   lambda n: set_wp(how_many="auto" if n == "Auto" else int(n)), rw - 120)
+        self.text(rx, y + 254, "LED boost", 10, WHITE)
+        self.toggle(rx + 120, y + 243, bool(wp.get("vivid", True)), lambda val: set_wp(vivid=val))
+        self.text(rx + 180, y + 254, "pale colors look white on LEDs: this keeps them strong", 9, DIM, width=rw - 180)
+        self.text(rx, y + 288, "Follow changes", 10, WHITE)
+        self.toggle(rx + 120, y + 277, bool(wp.get("follow", True)),
+                    lambda val: (wp.update(follow=val), eng.save_config()))
+        self.text(rx + 180, y + 288, "lights follow the screen, fading smoothly" if source == "Screen" else
+                  "new wallpaper = new light colors, by itself", 9, DIM, width=rw - 180)
+        y += 318
+        self.resize_card(top, x, w, y - top)
+        y += 22
+        # --- quick ways to use them ---
+        self.text(x, y + 6, "USE IT ON YOUR LIGHTS", 10, PINK, bold=True)
+        y += 28
+        cw = (w - 28) / 3
+        undo = eng._mix_undo is not None
+
+        def use_all():
+            if not colors:
+                return self.say("No wallpaper colors yet: click Scan again.")
+            eng.use_wallpaper_everywhere()
+            self.say("Every light now uses your wallpaper colors, with the effect it already had.")
+
+        def mix_up():
+            if not colors:
+                return self.say("No wallpaper colors yet: click Scan again.")
+            n = eng.mix_wallpaper_effects()
+            self.say(f"Mixed: {n} different effects, all in your wallpaper colors. Click Mix again for a new mix.")
+
+        def undo_mix():
+            if eng.undo_mix():
+                self.say("Your effects from before the mix are back.")
+
+        def stop():
+            eng.stop_wallpaper_everywhere()
+            self.say("Lights keep the colors they have now, but won't change with the wallpaper any more.")
+        boxes = [("SAME EFFECTS, NEW COLORS", "Every light keeps its effect and takes the wallpaper colors.",
+                  "Use on every light", use_all),
+                 ("MIX EFFECTS", "Every light gets a different effect, all in the same wallpaper colors.",
+                  "Mix effects", mix_up),
+                 ("STOP FOLLOWING", "Lights keep their colors as they are now, but stop following the wallpaper.",
+                  "Stop", stop)]
+        for k, (title, desc, label, fn) in enumerate(boxes):
+            bx = x + k * (cw + 14)
+            self.card(bx, y, cw, 128, pulse=k < 2)
+            self.text(bx + 20, y + 24, title, 10, CYAN, bold=True)
+            self.text(bx + 20, y + 42, desc, 9, DIM, width=cw - 40, anchor="nw")
+            bw = self.button(bx + 20, y + 86, label, fn, accent=k < 2, small=True)
+            if k == 1 and undo:
+                self.button(bx + 30 + bw, y + 86, "Undo mix", undo_mix, small=True)
+        y += 146
+        # --- each light on its own (click one: its settings drop down under it) ---
+        self.text(x, y + 6, "EACH LIGHT", 10, PINK, bold=True)
+        self.text(x + 100, y + 6, "how each light uses the colors  ·  click a light to open its effect and settings",
+                  9, DIM)
+        y += 30
+        zones = [z for z in eng.zones if z.leds > 0]
+        rows = [(GLOBAL, "All lights", None)] + [(z.key, self.label(z), z) for z in zones]
+        options = ["Off"] + list(wallpaper.ROLES)
+        g_role = eng.wallpaper_role(GLOBAL)
+        self.controllers = set()
+        opened = getattr(self, "wall_open", set())
+        for key, name, z in rows:
+            following = key != GLOBAL and not eng.uses_own_effect(key)
+            on = key == GLOBAL or eng.is_enabled(key)
+            eff = eng.get_effect(GLOBAL if following else key)
+            role = g_role if following else eng.wallpaper_role(key)
+            is_open = key in opened
+            tag = self.uid()                          # the whole row opens / closes its drop-down
+            poly = self.card(x, y, w, 62, tags=(tag,), pulse=False, fill=CARD_HI if role and not following else CARD)
+            if is_open:
+                self.view.itemconfig(poly, outline=CYAN)
+            self.text(x + 18, y + 31, "▼" if is_open else "▶", 11, CYAN if is_open else LAV, tags=(tag,))
+            self.text(x + 42, y + 22, name, 11, WHITE if on else DIM, bold=True, width=240, tags=(tag,))
+            sub = ("Off" if not on else f"follows All lights · {eff.name if eff else '-'}" if following
+                   else (eff.name if eff else "-"))
+            self.text(x + 42, y + 43, sub, 9, LAV if on else OFF, tags=(tag,), width=240)
+            self.bind_click(tag, lambda k=key: self.toggle_light_panel(k),
+                            lambda hov, pl=poly, o=is_open: self.view.itemconfig(pl, outline=CYAN if hov or o else EDGE))
+            if following:
+                self.text(x + 300, y + 31, "uses the All lights colors  ·  open it to give it its own effect", 9, DIM)
+            elif eff is None or not can_take_colors(eff):
+                self.text(x + 300, y + 31, "This effect has no colors to set.", 9, DIM)
+            else:
+                self.chips(x + 300, y + 17, options, role or "Off",
+                           lambda r, k=key: (eng.link_wallpaper(k, None if r == "Off" else r), self.rerender()),
+                           w - 300 - 150)
+            if role and colors:
+                self.diamonds(x + w - 136, y + 21, wallpaper.for_role(colors, role)[:6], 18, 4)
+            y += 70
+            if is_open:
+                y = self.light_panel(x, y - 4, w, key, following) + 12
+        return y
+
+    def toggle_light_panel(self, key):
+        """Open or close a light's drop-down settings on the Wallpaper page."""
+        opened = getattr(self, "wall_open", set())
+        opened.symmetric_difference_update({key})
+        self.wall_open = opened
+        self.rerender()
+
+    def light_panel(self, x, y, w, key, following):
+        """The drop-down under a light on the Wallpaper page: on/off, live LEDs, effect and its settings."""
+        eng = self.engine
+        top, px, pw = y, x + 18, w - 18
+        poly = self.card(px, y, pw, 10, pulse=False, fill=PANEL)
+        self.view.itemconfig(poly, outline=CYAN)
+        y += 18
+        ix, iw = px + 24, pw - 48
+        # on/off, blink, live LEDs
+        if key != GLOBAL:
+            self.text(ix, y + 12, "On", 10, WHITE)
+            self.toggle(ix + 34, y + 1, eng.is_enabled(key),
+                        lambda val, k=key: (eng.set_enabled(k, val), self.root.after(250, self.rerender)))
+            bw = self.button(ix + 100, y - 1, "Blink to find it", lambda k=key: eng.identify_lights([k]), small=True)
+            live, lx = key, ix + 100 + bw + 20
+        else:
+            zones = [z for z in eng.zones if z.leds > 0 and not eng.uses_own_effect(z.key) and eng.is_enabled(z.key)]
+            live, lx = (max(zones, key=lambda z: z.leds).key if zones else None), ix
+        if live:
+            self.strip(lx, y + 5, ix + iw - lx, live, 60, 14)
+        y += 40
+        # effect
+        self.text(ix, y + 6, "EFFECT", 9, LAV)
+        y += 20
+        eff = None if following else eng.get_effect(key)
+        opts = (["Follow All lights"] if key != GLOBAL else []) + eng.effect_names()
+        current = "Follow All lights" if following else (eff.name if eff else "")
+
+        def pick(name, k=key, was_following=following):
+            if name == "Follow All lights":
+                eng.set_override(k, False)
+            else:
+                if k != GLOBAL:
+                    eng.set_override(k, True)
+                eng.set_effect(k, name)
+                # a light that followed All lights keeps the wallpaper colors it had
+                if was_following and not eng.wallpaper_role(k) and eng.wallpaper_role(GLOBAL):
+                    eng.link_wallpaper(k, eng.wallpaper_role(GLOBAL))
+            self.rerender()
+        y = self.chips(ix, y, opts, current, pick, iw)
+        if following:
+            self.text(ix, y + 4, "Runs the All lights effect. Pick an effect above to give this light its own: it keeps "
+                                 "the wallpaper colors.", 9, DIM, width=iw)
+            y += 34
+        elif eff is not None:
+            if eff.description:
+                d = self.text(ix, y + 4, eff.description, 9, DIM, width=iw, anchor="nw")
+                y = self.view.bbox(d)[3] + 12
+            role = eng.wallpaper_role(key)
+            color_key = palette_param(eff) or color_param(eff)
+            self.controllers |= {k for p in eff.params.values() for k in (p.show_if or {})}
+            shown = [(k, p) for k, p in eff.params.items() if p.visible(eff.values) and not (role and k == color_key)]
+            if shown or role:
+                self.text(ix, y + 6, f"{eff.name.upper()} SETTINGS", 9, LAV)
+                y += 28
+            if role and color_key:
+                cols = wallpaper.for_role(eng.wallpaper_colors(), role)
+                self.text(ix, y + 10, "Colors", 11, WHITE)
+                ex = self.diamonds(ix + 220, y + 1, cols[:9], 18, 4) + 8
+                self.text(ex, y + 10, f"from your wallpaper ({role.lower()})", 9, CYAN)
+                y += 34
+            for k, p in shown:
+                y = self.param_row(ix, y, iw, k, p, eff.values.get(k, p.default), target=key)
+            bx = ix
+            bx += self.button(bx, y, "Reset to default", lambda k=key: (eng.reset_effect(k), self.rerender()),
+                              small=True) + 8
+            self.button(bx, y, "Open in Light settings", lambda k=key: self.open_settings(k), small=True)
+            y += 38
+        self.resize_card(top, px, pw, y - top)
+        return y
+
     # ---------- Preview ----------
     def page_preview(self):
         eng = self.engine
@@ -1067,7 +1383,24 @@ class NightCity:
             y += h + 12
             return top
 
-        top = row("Start with Windows", "Opens minimized when you sign in, so your lights come on by themselves.")
+        state, line, rows = eng.sync_status()
+        self._sync_seen = (state, line, rows, eng.sync_log)
+        h = 120 + 26 * len(rows)
+        top = row("Light sync", "", h)
+        self.text(x + 24, top + 48, line, 10, {"ok": CYAN, "busy": LAV, "problem": RED}[state])
+        self._sync_item = self.text(x + 24, top + 70, self.sync_when(), 9, DIM, width=w - 260)
+        self.text(x + 24, top + 88, "Lights look wrong anyway? Press Re-sync now (they freeze for a few seconds).", 9, DIM)
+        self.button(x + w - 180, top + 20, "Re-sync now", self.resync_now, accent=True)
+        ry = top + 118
+        for name, ok, words in rows:
+            self.text(x + 24, ry, "◆", 9, CYAN if ok else RED)
+            self.text(x + 44, ry, eng.display_name(name, name), 10, WHITE if ok else RED, width=350)
+            self.text(x + 410, ry, words, 10, DIM if ok else RED, width=w - 430)
+            ry += 26
+        top = row("Keep running in the background", "Closing the window hides LightDeck: your lights keep going. Click "
+                                                    "its icon next to the clock to open it, right-click to quit.")
+        self.toggle(x + w - 80, top + 24, eng.cfg.get("background", True), self.set_background)
+        top = row("Start with Windows", "Starts in the background when you sign in, so your lights come on by themselves.")
         self.toggle(x + w - 80, top + 24, startup.is_enabled(), lambda val: startup.set_enabled(val))
         top = row("Smoothness", "Frames per second sent to the lights. Slow devices are capped on their own.")
         self.slider(x + w - 330, top + 34, 230, FPS_MIN, FPS_MAX, 1, eng.cfg.get("fps", 60),
@@ -1095,6 +1428,19 @@ class NightCity:
                                     "classic window for now. LightDeck restarts in it (your lights blink once).")
         self.button(x + w - 230, top + 20, "Open classic window", lambda: switch_ui(self, "classic"), accent=True)
         return y
+
+    def sync_when(self):
+        eng = self.engine
+        ago = int(time.time() - eng.sync_checked) if eng.sync_checked else None
+        when = "Not checked yet" if ago is None else f"Checked {ago} s ago"
+        return when + (f"  ·  {eng.sync_log}" if eng.sync_log else "")
+
+    def resync_now(self):
+        self.engine.resync()
+        self.say("Re-syncing your lights...")
+
+    def set_background(self, on):
+        self.engine.cfg["background"] = bool(on)
 
     def say(self, msg):
         self.message = msg
@@ -1130,6 +1476,9 @@ class NightCity:
     # ================= animation =================
     def frame(self):
         self._job = None
+        if self.background.hidden or self.root.state() != "normal" and self.root.state() != "zoomed":
+            self._job = self.root.after(300, self.frame)      # nobody is looking: don't draw anything
+            return
         try:
             busy = self.animate()
         except tk.TclError:
@@ -1265,12 +1614,32 @@ class NightCity:
         eng = self.engine
         try:
             ok = bool(eng.client)
-            self.side.itemconfig(self.link_dot, fill=CYAN if ok and int(time.time() * 2) % 2 else
-                                 ("#1f6f86" if ok else RED))
-            self.side.itemconfig(self.link_text, text="OpenRGB linked" if ok else "Connecting...")
+            state, line, rows = eng.sync_status()
+            blink = int(time.time() * 2) % 2
+            self.side.itemconfig(self.link_dot, fill={"ok": CYAN if blink else "#1f6f86", "busy": LAV if blink else EDGE,
+                                                      "problem": RED}[state])
+            self.side.itemconfig(self.link_text, text=line, fill=RED if state == "problem" else DIM)
+            if self.page == "app":
+                if (state, line, rows, eng.sync_log) != self._sync_seen:
+                    self.rerender()
+                else:
+                    self.view.itemconfig(self._sync_item, text=self.sync_when())
             self.side.itemconfig(self.fps_text, text=f"{eng.actual_fps:5.0f} fps" if ok else "")
             if eng.reload_if_changed() and self.page in ("settings", "effects"):
                 self.rerender()
+            if eng.wall_colors_version != getattr(self, "_wall_colors_seen", 0):   # new wallpaper colors
+                self._wall_colors_seen = eng.wall_colors_version
+                self._wall_seen = eng.wall_version
+                if self.page in ("wallpaper", "palettes", "settings"):
+                    self.rerender()
+            elif eng.wall_version != getattr(self, "_wall_seen", 0):           # only the picture changed
+                self._wall_seen = eng.wall_version
+                item = getattr(self, "_wall_item", None)
+                if self.page == "wallpaper":
+                    if item:
+                        self.view.itemconfig(item[0], image=self.wall_image(item[1], item[2]))
+                    else:
+                        self.rerender()
             sig = (tuple((z.key, z.leds) for z in eng.zones), tuple(eng.cfg["disabled"]), tuple(eng.cfg["overrides"]),
                    tuple(sorted(eng.cfg["names"].items())), len(eng.other_devices))
             if sig != self.lights_sig:
@@ -1292,6 +1661,13 @@ class NightCity:
         self.root.after(500, self.slow)
 
     def on_close(self):
+        self.background.on_close()               # hides to the icon next to the clock, or quits
+
+    def on_shown(self):
+        self.rerender()
+
+    def quit(self):
+        self.background.close()
         try:
             self.engine.save_config()
         finally:
@@ -1303,6 +1679,7 @@ def switch_ui(ui, name):
     """Remember which window to use and restart LightDeck in it."""
     eng = ui.engine
     eng.cfg["ui"] = name
+    ui.background.close()
     try:
         eng.save_config()
     finally:
@@ -1311,5 +1688,6 @@ def switch_ui(ui, name):
             cmd = [sys.executable]
         else:
             cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")]
-        subprocess.Popen(cmd, cwd=os.path.dirname(cmd[-1]))
+        tray.release()
+        subprocess.Popen(cmd + [tray.RESTART], cwd=os.path.dirname(cmd[-1]))
         ui.root.destroy()

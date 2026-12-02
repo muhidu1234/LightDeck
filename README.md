@@ -21,6 +21,18 @@ window, and adds its own drivers for devices OpenRGB doesn't cover.
 and share codes to swap palettes with friends. Every palette can be renamed and recolored on the
 *Palettes* page; a palette works with every effect that has colors.
 
+## Wallpaper colors
+LightDeck reads what's on your desktop (the screen itself, a Wallpaper Engine wallpaper, or the normal
+Windows wallpaper), picks its strongest colors (tuned so they stay vivid on LEDs)
+and puts them on your lights. They stay when you switch effects and change by themselves when you
+change the wallpaper. Each light can use all the colors, only the main one or only the accents, and
+*Mix effects* gives every light a different effect in the same colors.
+
+## In the background, always in sync
+Closing the window keeps LightDeck running: its icon sits next to the clock (click to open, right-click to
+re-sync or quit). When the PC wakes from sleep LightDeck puts every light back by itself, and it keeps checking
+that each device is still in the right mode. *Settings > Light sync* shows every device and has *Re-sync now*.
+
 ## Install
 Download the latest `LightDeck-<version>-Windows.zip` from **Releases**, extract it and run
 `Install LightDeck.cmd`. Full instructions are in `READ ME FIRST.txt` inside the zip.

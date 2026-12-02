@@ -19,7 +19,14 @@ if (-not (Test-Path (Join-Path $app 'LightDeck.exe'))) {
 $running = Get-Process LightDeck -ErrorAction SilentlyContinue
 if ($running) {
     Write-Host '  Closing the running LightDeck...'
-    $running | ForEach-Object { $null = $_.CloseMainWindow() }
+    # since 1.23 LightDeck may be hidden in the background: ask its tray icon to quit (it saves its settings)
+    Add-Type -Namespace LightDeckSetup -Name Win -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string w);
+[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+'@
+    $tray = [LightDeckSetup.Win]::FindWindowW('LightDeckTrayWindow', [NullString]::Value)
+    if ($tray -ne [IntPtr]::Zero) { $null = [LightDeckSetup.Win]::PostMessageW($tray, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+    else { $running | ForEach-Object { $null = $_.CloseMainWindow() } }
     Start-Sleep 3
     Get-Process LightDeck -ErrorAction SilentlyContinue | Stop-Process -Force
 }
@@ -59,7 +66,7 @@ if ($wantStartup) {
     New-Item -Path $runKey -Force -ErrorAction SilentlyContinue | Out-Null
     Set-ItemProperty $runKey -Name LightDeck -Value ('"' + (Join-Path $dst 'LightDeck.exe') + '" --startup')
     Remove-ItemProperty $approvedKey -Name LightDeck -ErrorAction SilentlyContinue
-    Write-Host '  LightDeck will start with Windows (minimized). Change it any time in LightDeck > Settings.'
+    Write-Host '  LightDeck will start with Windows (in the background). Change it any time in LightDeck > Settings.'
 } else {
     Remove-ItemProperty $runKey -Name LightDeck -ErrorAction SilentlyContinue
     Remove-ItemProperty $approvedKey -Name LightDeck -ErrorAction SilentlyContinue

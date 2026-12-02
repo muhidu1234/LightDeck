@@ -205,6 +205,41 @@ def apply_palette(effect, colors):
     return key
 
 
+def color_param(effect):
+    """The key of the effect's single-color setting (e.g. Solid Color's "Color"), or None."""
+    for key, p in getattr(effect, "params", {}).items():
+        if p.kind == "color":
+            return key
+    return None
+
+
+def own_colors_chosen(effect, key):
+    """After setting `key`: did that replace the colors apply_colors() put in? True when `key` is the
+    color/palette setting itself, or a switch that hides the palette (e.g. a ready-made color choice)."""
+    pkey = palette_param(effect)
+    if pkey is not None:
+        return key == pkey or not effect.params[pkey].visible(effect.values)
+    return key == color_param(effect)
+
+
+def can_take_colors(effect):
+    """Can apply_colors() change this effect's colors?"""
+    return bool(palette_param(effect) or color_param(effect))
+
+
+def apply_colors(effect, colors):
+    """Like apply_palette(), but effects without a palette get the first color in their color setting.
+    Used for the wallpaper colors, so they work with every effect that has any color to set."""
+    if not colors:
+        return None
+    key = apply_palette(effect, colors)
+    if key is None:
+        key = color_param(effect)
+        if key is not None:
+            effect.values[key] = colors[0]
+    return key
+
+
 def share_code(name, colors):
     """A line of text a friend can paste into their own LightDeck."""
     return f"{SHARE_PREFIX} {name.replace('|', ' ')} | {' '.join(colors)}"

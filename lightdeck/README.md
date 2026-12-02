@@ -66,6 +66,18 @@ then copy `dist\LightDeck\LightDeck.exe` and `dist\LightDeck\_internal` over the
   *My palettes* has 8 slots for your own: save the current colors, rename, share as a code
   (`LightDeck palette: name | #hex #hex`) or paste a friend's code. Saved as `palette_slots` and
   `palette_edits` in config.json; the Classic window's preset list shows them too.
+- **Wallpaper** (1.23): picks the main colors of what's on your desktop - *Read from*: **Screen** (the main
+  screen every 3 s, LightDeck's own window left out; works with animated wallpapers, apps and games),
+  **Wallpaper Engine** (the preview picture of its current wallpaper, found via Steam's library folders) or
+  **Windows wallpaper** (*How many*: Auto = every clearly different color it finds, up to 8 plus a soft
+  white for mist/clouds, or 3-8; the % under each color = how much of the picture has it; changes fade over 1.5 s, *LED boost* makes
+  them strong enough for LEDs) and puts them on your lights. A light that follows the wallpaper keeps
+  the colors when you switch effects, and gets new ones when the wallpaper changes (*Follow changes*).
+  Each light chooses *All colors*, *Main color* or *Accents*. *Use on every light* keeps every light's
+  effect; *Mix effects* gives every light a different effect in the same colors (*Undo mix* puts the
+  old ones back). Picking your own colors on a light stops it following. Also on the Palettes page
+  (*From your wallpaper*), under Light settings, and in the Classic window's preset list.
+  Saved as `wallpaper` and `wallpaper_links` in config.json.
 - **Classic**: the original window with every tool (LED count, splitting, Wi-Fi lights, recording).
   Night City > Settings > *Classic window*; back with Settings > Window style > *Switch to the new look*.
   The choice is saved as `"ui"` in config.json.

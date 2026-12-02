@@ -17,8 +17,9 @@ if str(APP_DIR) not in sys.path:
 
 from effect_base import Effect  # noqa: E402
 from driver_base import load_drivers  # noqa: E402
+import sync  # noqa: E402
 
-VERSION = "1.22"
+VERSION = "1.23"
 
 
 def _user_dir():
@@ -133,7 +134,20 @@ DEFAULT_CONFIG = {
     "targets": {GLOBAL: {"effect": "Rainbow Strips", "values": {}}},
     "palette_slots": [],   # your own palettes: [{"name", "colors"} or None, ...] (PALETTE_SLOTS of them)
     "palette_edits": {},   # ready-made palette name -> {"name": your name, "colors": your colors}
+    # wallpaper colors: picked from the desktop picture; "follow" = scan again when the wallpaper changes
+    # source: "Screen" (what the main screen shows), "Wallpaper Engine" or "Windows wallpaper" (wallpaper.SOURCES)
+    # how_many: "auto" (as many colors as the picture has, up to 8) or a number; shares: color -> part of picture
+    "wallpaper": {"source": "Screen", "follow": True, "how_many": "auto", "vivid": True, "colors": [], "shares": {},
+                  "sig": ""},
+    "background": True,    # closing the window keeps LightDeck running (icon next to the clock)
+    "wallpaper_links": {},  # light key (or GLOBAL) -> how it uses the wallpaper colors (wallpaper.ROLES)
 }
+SYNC_EVERY = 10.0          # seconds for one round of "is every device still doing what LightDeck says?"
+STUCK_AFTER = 6.0          # an own driver that needs longer than this for one frame is stuck
+WAKE_PLAN = ((1.5, "reconnect"), (5.0, "detect"), (16.0, "if missing"), (40.0, "if missing"))   # seconds after wake-up
+WALLPAPER_CHECK = 3.0      # seconds between "did the wallpaper change?" checks (and screen readings)
+WALLPAPER_FADE = 1.5       # seconds the lights take to fade to new wallpaper colors
+SCREEN_MIN_CHANGE = 28     # "Screen": ignore smaller color changes (0-255), so the lights stay calm
 
 
 ORDER_ALONG = "along"    # LEDs run down strip 1, then strip 2, ...
@@ -263,8 +277,25 @@ class Engine:
         self.total_packets = 0
         self.started_at = time.time()
         self._packet_count = {}
+        self.wall_thumb = None               # small picture of the wallpaper (Pillow), for the app
+        self.wall_error = ""
+        self._wall_checked = 0.0
+        self._wall_busy = False
+        self._mix_undo = None                # what "Mix effects" replaced, for Undo
+        self.wall_version = 0                # goes up when the wallpaper picture changes (the app redraws it)
+        self.wall_colors_version = 0         # goes up when the colors (or the problem message) change
+        self._wall_fade = None               # (old colors, new colors, start) while lights fade to new colors
         self.identify = (frozenset(), 0.0)   # (keys to blink, until)
         self.order_test = ("", 0.0, 0.0)     # (header key, started, seconds) for "Show LED order"
+        self.sync_log = ""                   # what was last put right, and when
+        self.sync_checked = 0.0              # time.time() of the last check of any device
+        self._sync_next = 0.0
+        self._sync_turn = 0
+        self._sync_fixes = {}                # device name -> times it had to be put back
+        self._sync_notes = {}                # device name -> problem in plain words
+        self._known = set()                  # devices seen this session (a missing one is a problem)
+        self._plan = []                      # re-syncs to do: [(perf_counter time, how, why)]
+        self._stuck = {}                     # own driver name -> times it got stuck
         self._stop = threading.Event()
         self._reconnect = threading.Event()
         self._rebuild = threading.Event()
@@ -282,6 +313,10 @@ class Engine:
         for k, v in DEFAULT_CONFIG.items():
             cfg.setdefault(k, json.loads(json.dumps(v)))
         cfg["targets"].setdefault(GLOBAL, {"effect": "Rainbow Strips", "values": {}})
+        wp = cfg["wallpaper"] if isinstance(cfg.get("wallpaper"), dict) else {}
+        cfg["wallpaper"] = {**DEFAULT_CONFIG["wallpaper"], **wp}
+        if not isinstance(cfg.get("wallpaper_links"), dict):
+            cfg["wallpaper_links"] = {}
         return cfg
 
     def save_config(self):
@@ -292,7 +327,14 @@ class Engine:
                 t = self.cfg["targets"].setdefault(target, {"effect": eff.name, "values": {}})
                 t["effect"] = eff.name
                 t.setdefault("values", {})[eff.name] = dict(eff.values)
-            CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2), encoding="utf-8")
+            # write next to it first, then swap: a half-written file can never replace the real settings
+            tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+            text = json.dumps(self.cfg, indent=2)
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, CONFIG_PATH)
+            except OSError:                    # e.g. the file is open in another app right now
+                CONFIG_PATH.write_text(text, encoding="utf-8")
 
     # ---------- names ----------
     def display_name(self, key, default):
@@ -378,6 +420,189 @@ class Engine:
                 edits.pop(orig, None)
         self.save_config()
 
+    # ---------- wallpaper colors ----------
+    # A light (or All lights) can be "linked" to the wallpaper: its effect gets the wallpaper colors, keeps them
+    # when you switch to another effect, and gets the new ones when the wallpaper changes. Each link has a role:
+    # all colors, only the main color, or only the accents (wallpaper.ROLES), so lights can use them differently.
+    def wallpaper_colors(self):
+        return list(self.cfg["wallpaper"].get("colors") or [])
+
+    def wallpaper_role(self, target):
+        """How this light uses the wallpaper colors (a wallpaper.ROLES entry), or None if it doesn't."""
+        return self.cfg["wallpaper_links"].get(target)
+
+    def link_wallpaper(self, target, role="All colors"):
+        """Make a light (or GLOBAL) use the wallpaper colors; role=None stops it (its colors stay as they are)."""
+        if not role and target not in self.cfg["wallpaper_links"]:
+            return
+        with self.lock:
+            if role:
+                self.cfg["wallpaper_links"][target] = role
+                self._apply_wallpaper(target)
+            else:
+                self.cfg["wallpaper_links"].pop(target, None)
+        self.save_config()
+
+    def _apply_wallpaper(self, target, colors=None):
+        import wallpaper
+        from effect_base import apply_colors
+        role = self.cfg["wallpaper_links"].get(target)
+        colors = colors or self.wallpaper_colors()
+        if not role or not colors:
+            return False
+        eff = self.get_effect(target)
+        return bool(eff is not None and apply_colors(eff, wallpaper.for_role(colors, role)))
+
+    def use_wallpaper_everywhere(self, role="All colors"):
+        """All lights, and every light with its own effect, use the wallpaper colors (their effects stay)."""
+        with self.lock:
+            live = {z.key for z in self.zones}
+            own = [k for k in self.cfg["overrides"] if k in live or not live]   # skip lights that aren't there
+            for t in [GLOBAL] + own:
+                self.cfg["wallpaper_links"][t] = role
+                self._apply_wallpaper(t)
+        self.save_config()
+
+    def stop_wallpaper_everywhere(self):
+        with self.lock:
+            self.cfg["wallpaper_links"] = {}
+        self.save_config()
+
+    def mix_wallpaper_effects(self, role="All colors"):
+        """Every light gets its own effect (a different one each, shuffled on every call), all in the
+        wallpaper colors. Lights with the same name (e.g. two RAM sticks) get the same effect so they match.
+        Returns how many different effects were handed out."""
+        import random
+        from effect_base import palette_param
+        names = [n for n, cls in self.effect_classes.items() if palette_param(cls)]
+        if not names:
+            return 0
+        random.shuffle(names)
+        with self.lock:
+            zones = [z for z in self.zones if z.leds > 0 and self.is_enabled(z.key)]
+            self._mix_undo = {
+                "overrides": list(self.cfg["overrides"]),
+                "links": dict(self.cfg["wallpaper_links"]),
+                "effects": {z.key: self.cfg["targets"].get(z.key, {}).get("effect") for z in zones},
+            }
+            groups = {}
+            for z in zones:
+                groups.setdefault(self.light_name(z), []).append(z)
+            for i, zs in enumerate(groups.values()):
+                for z in zs:
+                    self.set_override(z.key, True)
+                    self.cfg["wallpaper_links"][z.key] = role
+                    self.set_effect(z.key, names[i % len(names)])
+            self.cfg["wallpaper_links"][GLOBAL] = role
+            self._apply_wallpaper(GLOBAL)
+        self.save_config()
+        return min(len(groups), len(names))
+
+    def undo_mix(self):
+        """Put back the effects that the last "Mix effects" replaced. Returns False if there is nothing to undo."""
+        u, self._mix_undo = self._mix_undo, None
+        if not u:
+            return False
+        with self.lock:
+            self.cfg["overrides"] = list(u["overrides"])
+            self.cfg["wallpaper_links"] = dict(u["links"])
+            for key, name in u["effects"].items():
+                if name:
+                    self.set_effect(key, name)
+                else:                                    # it never had an effect of its own
+                    self.effects.pop(key, None)
+                    self.cfg["targets"].pop(key, None)
+        self.save_config()
+        return True
+
+    def scan_wallpaper(self, force=True):
+        """Read the colors again (in the background). wall_version goes up when the picture changed,
+        wall_colors_version when the colors (or the problem message) changed.
+        force=False: skip it if the wallpaper is the same as last time (the screen is always read again)."""
+        if self._wall_busy:
+            return
+        self._wall_busy = True
+        threading.Thread(target=self._scan_wallpaper, args=(force,), daemon=True).start()
+
+    def _scan_wallpaper(self, force):
+        import wallpaper
+        wp = self.cfg["wallpaper"]
+        source = wp.get("source") if wp.get("source") in wallpaper.SOURCES else wallpaper.SOURCES[0]
+        screen = source == "Screen"
+        error = self.wall_error
+        try:
+            sig = wallpaper.signature(source)
+            if not force and not screen and sig == wp.get("sig") and wp.get("colors") and self.wall_thumb is not None:
+                return
+            img = wallpaper.load(source)
+            if img is None:
+                error = wallpaper.last_problem
+                return
+            if screen and wallpaper.is_blank(img):
+                if not self.wallpaper_colors():
+                    error = "The screen is black right now."
+                return                         # a game loading, waking up...: keep the colors as they were
+            error = ""
+            self.wall_thumb = img
+            self.wall_version += 1
+            old = self.wallpaper_colors()
+            want = wp.get("how_many", "auto")
+            want = None if want == "auto" else max(2, min(wallpaper.MAX_COLORS, int(want)))
+            found = wallpaper.analyze(img, want, bool(wp.get("vivid", True)))
+            colors, shares = [c for c, _ in found], dict(found)
+            if screen and old:
+                colors = wallpaper.match_order(old, colors)         # each color stays on the same lights
+                if not force and wallpaper.difference(old, colors) < SCREEN_MIN_CHANGE:
+                    return                                         # about the same as before: keep the lights calm
+            with self.lock:
+                wp["colors"], wp["shares"], wp["sig"] = colors, shares, sig or ""
+                if colors != old:
+                    self.wall_colors_version += 1
+                    if old and self.cfg["wallpaper_links"]:
+                        self._wall_fade = (old, colors, time.perf_counter())   # the render loop fades over
+                    else:
+                        self._apply_wallpaper_all()
+            if not screen:                     # (the screen changes all the time: the app saves now and then)
+                self.save_config()
+        except Exception as e:
+            error = f"Couldn't read the colors ({e})."
+        finally:
+            if error != self.wall_error:
+                self.wall_error = error
+                self.wall_colors_version += 1
+            self._wall_busy = False
+
+    def _apply_wallpaper_all(self, colors=None):
+        with self.lock:
+            for target in list(self.cfg["wallpaper_links"]):
+                self._apply_wallpaper(target, colors)
+
+    def _check_wallpaper(self):
+        """Called from the render loop: fades lights to new colors, and every few seconds notices a new
+        wallpaper (cheap, no picture opened) or reads the screen again."""
+        now = time.perf_counter()
+        fade = self._wall_fade
+        if fade is not None:
+            old, new, start = fade
+            f = min(1.0, (now - start) / WALLPAPER_FADE)
+            import wallpaper
+            f = f * f * (3 - 2 * f)                                # smooth start and end
+            self._apply_wallpaper_all(new if f >= 1 else wallpaper.blend(old, new, f))
+            if f >= 1 and self._wall_fade is fade:
+                self._wall_fade = None
+        if now - self._wall_checked < WALLPAPER_CHECK:
+            return
+        self._wall_checked = now
+        wp = self.cfg["wallpaper"]
+        if not wp.get("follow") or not self.cfg["wallpaper_links"] or self._wall_busy:
+            return
+        try:
+            import wallpaper
+            if wp.get("source") == "Screen" or wallpaper.signature(wp.get("source")) != wp.get("sig"):
+                self.scan_wallpaper(force=False)
+        except Exception:
+            pass
+
     # ---------- effects ----------
     def effect_names(self):
         return sorted(self.effect_classes)
@@ -409,6 +634,7 @@ class Engine:
         with self.lock:
             self._remember(target)
             self.effects[target] = self._instantiate(target, name)
+            self._apply_wallpaper(target)          # a light that follows the wallpaper keeps its colors
             for k in [k for k in self.states if k[0] == target]:
                 del self.states[k]
             return self.effects[target]
@@ -419,6 +645,7 @@ class Engine:
             if eff:
                 self.cfg["targets"][target]["values"].pop(eff.name, None)
                 self.effects[target] = self._instantiate(target, eff.name)
+                self._apply_wallpaper(target)
             return self.effects[target]
 
     def reload_if_changed(self):
@@ -936,6 +1163,7 @@ class Engine:
             self.zones, self.dev_led_counts = zones, counts
             self.dev_info = info
             self.states = {}
+        self._known = self._known | {d["name"] for d in info}
         total = sum(counts)
         extra = f" (+ {', '.join(e.display for e in self.extras)})" if self.extras else ""
         self.status = f"Connected: {len(counts)} devices, {total} LEDs{extra}"
@@ -955,6 +1183,157 @@ class Engine:
             pass
         self.client = None
 
+    # ---------- staying in sync ----------
+    def resync(self, why="you asked"):
+        """Put every light back under control: OpenRGB detects its devices again, own drivers reopen."""
+        self._known = set()
+        self._stuck = {}
+        self._sync_fixes = {}
+        self._plan = [(time.perf_counter(), "detect", why)]
+
+    def woke_up(self, seconds):
+        """The PC was asleep: devices come back one by one, so try right away and again a bit later."""
+        now = time.perf_counter()
+        self._wall_checked = now + 8             # the screen is still black: don't read colors from it yet
+        self._plan = [(now + after, how, "the PC woke up") for after, how in WAKE_PLAN]
+
+    def _watch_sleep(self):
+        before = sync.slept_seconds()
+        while not self._stop.wait(1.0):
+            now = sync.slept_seconds()
+            if now - before > 3:
+                self.woke_up(now - before)
+            before = now
+
+    def missing_devices(self):
+        here = {d["name"] for d in self.ogb_info} | {e.display for e in self.extras}
+        return sorted(self._known - here)
+
+    def _run_plan(self):
+        """Render loop: do the next re-sync when its time has come."""
+        plan = self._plan
+        if not plan or time.perf_counter() < plan[0][0]:
+            return
+        _, how, why = plan[0]
+        missing = self.missing_devices()
+        if how != "if missing" or missing or self._sync_notes:
+            self._do_resync("detect" if how == "if missing" else how, why)
+        if self._plan is plan:                   # (a newer plan may have come in meanwhile)
+            self._plan = plan[1:]
+
+    def _do_resync(self, how, why):
+        self.status = "Putting your lights back in sync..."
+        old, self.extras = list(self.extras), []
+        closing = []
+        for ex in old:                           # own drivers: close and reopen (their connection may be dead)
+            ex.alive = False
+            t = threading.Thread(target=ex.close, daemon=True)
+            t.start()
+            closing.append(t)
+        until = time.perf_counter() + 2
+        for t in closing:
+            t.join(max(0.0, until - time.perf_counter()))
+        self._disconnect()
+        if how == "detect" and port_open():
+            sync.rescan_openrgb(HOST, PORT, stop=self._stop)
+        self._sync_notes = {}
+        self._sync_next = 0.0
+        self._extras_checked = 0.0
+        try:
+            self._connect()
+            self.sync_log = f"Re-synced at {time.strftime('%H:%M')} ({why})"
+        except Exception as e:                   # the main loop keeps retrying
+            self._disconnect()
+            self.status = f"Not connected ({e}) - retrying..."
+
+    def _check_sync(self):
+        """Render loop: look at one device at a time, so a round takes SYNC_EVERY seconds without any stutter.
+        OpenRGB can't see the LEDs; what can be checked is that the device is still in the live mode
+        (another app may have changed it), and that new colors keep going out."""
+        now = time.perf_counter()
+        if now < self._sync_next or self.client is None:
+            return
+        devs = list(self.client.devices)
+        n = len(devs) + len(self.extras)
+        self._sync_next = now + SYNC_EVERY / max(1, n)
+        if not n:
+            return
+        self._sync_turn = (self._sync_turn + 1) % n
+        i = self._sync_turn
+        if i < len(devs):
+            self._check_openrgb_device(i, devs[i], now)
+        else:
+            self._check_driver(self.extras[i - len(devs)], now)
+        self.sync_checked = time.time()
+
+    def _check_openrgb_device(self, i, dev, now):
+        kind, mode = self.dev_ctrl[i] if i < len(self.dev_ctrl) else (CTRL_NONE, None)
+        if dev is None or kind == CTRL_NONE or i >= len(self.ogb_info):
+            return
+        name = self.ogb_info[i]["name"]
+        note = ""
+        dev.update()                             # ask OpenRGB what this device is doing now
+        if mode is not None and dev.modes[dev.active_mode].name != mode.name:
+            found = dev.modes[dev.active_mode].name
+            send_mode(dev, mode)
+            if i < len(self._last_sent):
+                self._last_sent[i] = (None, 0.0)
+            times = [t for t in self._sync_fixes.get(name, []) if now - t < 600] + [now]
+            self._sync_fixes[name] = times
+            self.sync_log = f"{name} was showing \"{found}\": put back at {time.strftime('%H:%M')}"
+            if len(times) >= 3:
+                note = "another app keeps changing it"
+        elif i < len(self._last_sent) and kind != CTRL_SINGLE:
+            sent = self._last_sent[i][1]
+            if sent and now - sent > 10:
+                note = "no colors are going out"
+        self._set_note(name, note)
+
+    def _check_driver(self, ex, now):
+        note = ""
+        since = ex.busy_since
+        if since and now - since > STUCK_AFTER:
+            count = self._stuck[ex.display] = self._stuck.get(ex.display, 0) + 1
+            if count <= 3:                       # it doesn't answer: open it again
+                ex.alive = False
+                self.extras.remove(ex)
+                threading.Thread(target=ex.close, daemon=True).start()
+                self._extras_checked = 0.0
+                self._rebuild.set()
+                self.sync_log = f"{ex.display} didn't answer: opened again at {time.strftime('%H:%M')}"
+                return
+            note = "it doesn't answer: unplug it and plug it back in"
+        self._set_note(ex.display, note)
+
+    def _set_note(self, name, note):
+        if note:
+            self._sync_notes[name] = note
+        else:
+            self._sync_notes.pop(name, None)
+
+    def sync_status(self):
+        """(state, one line, [(device name, ok, words), ...]); state: "ok", "busy" or "problem"."""
+        notes, missing = dict(self._sync_notes), self.missing_devices()
+        rows = []
+        for info in list(self.ogb_info):
+            name = info["name"]
+            if info.get("ctrl") == CTRL_NONE:
+                rows.append((name, True, "found, but can't be controlled"))
+            else:
+                rows.append((name, name not in notes, notes.get(name, "in sync")))
+        for ex in list(self.extras):
+            rows.append((ex.display, ex.display not in notes, notes.get(ex.display, "in sync")))
+        rows += [(name, False, "not found: unplugged, or still waking up") for name in missing]
+        bad = sum(1 for r in rows if not r[1])
+        plan = self._plan
+        if plan and plan[0][1] != "if missing":
+            return "busy", "Re-syncing your lights...", rows
+        if self.client is None:
+            return "busy", "Connecting...", rows
+        if bad:
+            return ("busy" if plan else "problem"), f"{bad} device{'s' if bad != 1 else ''} out of sync", rows
+        return "ok", f"All {len(rows)} devices in sync" if len(rows) != 1 else "Your device is in sync", rows
+
     # ---------- main loop ----------
     def start(self):
         if getattr(self, "_thread", None) is not None and self._thread.is_alive():
@@ -966,6 +1345,7 @@ class Engine:
             pass
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+        threading.Thread(target=self._watch_sleep, daemon=True, name="sleep watch").start()
 
     def stop(self):
         self._stop.set()
@@ -1098,6 +1478,7 @@ class Engine:
             if self._reconnect.is_set():
                 self._reconnect.clear()
                 self._disconnect()
+            self._run_plan()
             if self.client is None:
                 try:
                     self._connect()
@@ -1109,11 +1490,13 @@ class Engine:
                 next_frame = time.perf_counter()
             try:
                 self._check_device_changes()
+                self._check_sync()
             except Exception as e:
                 self.status = f"Lost connection ({e}) - reconnecting..."
                 self._disconnect()
                 continue
             self._scan_others()
+            self._check_wallpaper()
             if self._scan_extras():
                 self._rebuild.set()
             if self._rebuild.is_set():
